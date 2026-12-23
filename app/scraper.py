@@ -1,12 +1,12 @@
 import os
 import re
 import io
+import time
 import logging
 from typing import List, Optional, Dict, Any
 from datetime import date
 from playwright.async_api import async_playwright
 from pypdf import PdfReader
-import httpx
 
 from app.models import JurisprudenciaResult, SearchResponse
 
@@ -29,6 +29,7 @@ class CendojScraper:
         self.browser = None
         self.context = None
         self.page = None
+        self._captcha_ocr = None
         self.base_url = "https://www.poderjudicial.es/search/indexAN.jsp"
         self._init_cache()
 
@@ -455,77 +456,149 @@ class CendojScraper:
 
         return SearchResponse(total=total, results=results)
 
+    def _pdf_bytes_or_none(self, body: bytes, status: int, url: str) -> Optional[bytes]:
+        if body and (b"Descargas masivas" in body or "captcha.jsp" in url):
+            logger.warning(f"CENDOJ pide captcha de descargas masivas en {url}")
+            raise Exception(
+                "CENDOJ exige el captcha de control de descargas masivas antes de entregar el PDF"
+            )
+        if status >= 400:
+            logger.warning(f"PDF respondió HTTP {status} en {url}")
+            return None
+        if not body or not body.startswith(b"%PDF"):
+            logger.warning(f"HTTP {status} en {url} no es un PDF ({len(body or b'')} bytes)")
+            return None
+        logger.info(f"PDF obtenido: HTTP {status}, {len(body)} bytes, {url}")
+        return body
+
+    CAPTCHA_MAX_ATTEMPTS = 6
+
+    def _get_captcha_ocr(self):
+        if self._captcha_ocr is None:
+            import ddddocr
+            logger.info("Cargando OCR de captchas (ddddocr)...")
+            self._captcha_ocr = ddddocr.DdddOcr(show_ad=False)
+        return self._captcha_ocr
+
+    @staticmethod
+    def _captcha_frame(page):
+        return next((f for f in page.frames if "captcha.jsp" in f.url), None)
+
+    async def _solve_captcha(self, page) -> bool:
+        """Resuelve el captcha 'Control Descargas masivas' rellenando el formulario."""
+        try:
+            ocr = self._get_captcha_ocr()
+        except Exception as e:
+            logger.error(f"No se pudo cargar el OCR de captchas: {e}")
+            return False
+
+        for attempt in range(1, self.CAPTCHA_MAX_ATTEMPTS + 1):
+            frame = self._captcha_frame(page)
+            if frame is None:
+                return True
+            try:
+                png = await frame.locator("img").first.screenshot(timeout=10000)
+                answer = (ocr.classification(png) or "").strip()
+            except Exception as e:
+                logger.warning(f"No se pudo leer el captcha (intento {attempt}): {e}")
+                await page.wait_for_timeout(1500)
+                continue
+            if not answer:
+                logger.warning(f"OCR devolvió vacío (intento {attempt})")
+                await page.wait_for_timeout(1000)
+                continue
+            logger.info(f"Captcha CENDOJ (intento {attempt}/{self.CAPTCHA_MAX_ATTEMPTS}): OCR='{answer}'")
+            try:
+                await frame.fill("#captcha", answer)
+                await frame.press("#captcha", "Enter")
+            except Exception as e:
+                logger.warning(f"No se pudo enviar el captcha: {e}")
+                await page.wait_for_timeout(1500)
+                continue
+
+            # Esperar a que el captcha desaparezca (acierto) o cambie la imagen (fallo)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                await page.wait_for_timeout(500)
+                frame = self._captcha_frame(page)
+                if frame is None:
+                    logger.info("Captcha resuelto.")
+                    return True
+                try:
+                    current = await frame.locator("img").first.screenshot(timeout=2000)
+                except Exception:
+                    continue
+                if current != png:
+                    break
+
+        solved = self._captcha_frame(page) is None
+        if not solved:
+            logger.warning(f"Captcha no resuelto tras {self.CAPTCHA_MAX_ATTEMPTS} intentos")
+        return solved
+
     async def download_pdf_bytes(self, pdf_url: str) -> bytes:
+        # CENDOJ blocks non-browser clients (httpx gets HTTP 403) and its PDF
+        # viewer does not trigger expect_download. Chrome loads the document
+        # page, the 'Descargas masivas' captcha is solved with OCR in the same
+        # session, and the PDF is fetched with fetch() from that page.
         logger.info(f"Resolving real PDF URL from container: {pdf_url}")
-        
-        # Navigate to the PDF container URL first to resolve the real PDF location
+        pdf_bytes = None
         real_pdf_url = None
+        temp_page = await self.context.new_page()
         try:
             logger.info("Resolving real PDF URL from container page...")
-            temp_page = await self.context.new_page()
-            await temp_page.goto(pdf_url, timeout=15000)
-            await temp_page.wait_for_load_state("networkidle")
-            
-            # Find direct PDF link or embedded object data attribute
+            await temp_page.goto(pdf_url, timeout=30000, wait_until="domcontentloaded")
+            try:
+                await temp_page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception as e:
+                logger.info(f"networkidle no llegó en la ficha: {e}")
+
+            if self._captcha_frame(temp_page) is not None:
+                logger.info("CENDOJ pide el captcha de control de descargas; resolviendo con OCR...")
+                await self._solve_captcha(temp_page)
+
             real_pdf_el = temp_page.locator('object[data*="accessToPDF"], a[href*="accessToPDF"]')
             if await real_pdf_el.count() > 0:
                 element = real_pdf_el.first
                 tag_name = await element.evaluate("el => el.tagName.toLowerCase()")
-                if tag_name == "object":
-                    real_pdf_url = await element.get_attribute("data")
-                else:
-                    real_pdf_url = await element.get_attribute("href")
+                attr = "data" if tag_name == "object" else "href"
+                real_pdf_url = await element.get_attribute(attr)
+
+            if real_pdf_url and not real_pdf_url.startswith("http"):
+                real_pdf_url = (
+                    f"https://www.poderjudicial.es{real_pdf_url}"
+                    if real_pdf_url.startswith("/")
+                    else f"https://www.poderjudicial.es/search/{real_pdf_url}"
+                )
+            if real_pdf_url:
+                logger.info(f"Resolved real PDF URL successfully: {real_pdf_url}")
+
+            target = real_pdf_url or pdf_url
+            logger.info(f"Pidiendo el PDF desde la página autenticada: {target}")
+            result = await temp_page.evaluate(
+                """async (url) => {
+                    const r = await fetch(url, {credentials: 'include'});
+                    const buf = new Uint8Array(await r.arrayBuffer());
+                    let bin = '';
+                    for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+                    return {status: r.status, ct: r.headers.get('content-type'), b64: btoa(bin)};
+                }""",
+                target,
+            )
+            import base64
+            body = base64.b64decode(result["b64"])
+            pdf_bytes = self._pdf_bytes_or_none(body, result["status"], target)
+            logger.info(
+                f"fetch del PDF: HTTP {result['status']} ({result['ct']}), {len(body)} bytes"
+            )
+            if pdf_bytes is None:
+                raise Exception(f"HTTP error status: {result['status']}")
+        finally:
             await temp_page.close()
-        except Exception as e:
-            logger.warning(f"Failed resolving real PDF URL from page container: {e}")
-
-        # Resolve real PDF URL path
-        if real_pdf_url:
-            if not real_pdf_url.startswith("http"):
-                real_pdf_url = f"https://www.poderjudicial.es{real_pdf_url}" if real_pdf_url.startswith("/") else f"https://www.poderjudicial.es/search/{real_pdf_url}"
-            logger.info(f"Resolved real PDF URL successfully: {real_pdf_url}")
-        else:
-            logger.info("Could not resolve specific real PDF URL, falling back to container URL")
-            real_pdf_url = pdf_url
-
-        # Download PDF bytes using Playwright page context
-        pdf_bytes = None
-        try:
-            logger.info(f"Downloading PDF bytes via Playwright navigation from: {real_pdf_url}...")
-            temp_page = await self.context.new_page()
-            async with temp_page.expect_download(timeout=25000) as download_info:
-                await temp_page.goto(real_pdf_url)
-            download = await download_info.value
-            download_path = await download.path()
-            with open(download_path, "rb") as f:
-                pdf_bytes = f.read()
-            await temp_page.close()
-            logger.info("Downloaded PDF bytes via Playwright expect_download successfully.")
-        except Exception as e:
-            logger.warning(f"Playwright download failed: {e}. Trying httpx fallback...")
-
-        # Fallback to httpx using playwright session cookies
-        if not pdf_bytes:
-            try:
-                cookies = await self.context.cookies()
-                cookie_dict = {c['name']: c['value'] for c in cookies}
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    "Accept-Language": "es-ES,es;q=0.9,en;q=0.8"
-                }
-                async with httpx.AsyncClient(cookies=cookie_dict, headers=headers, follow_redirects=True, timeout=20.0) as client:
-                    response = await client.get(real_pdf_url)
-                    if response.status_code == 200:
-                        pdf_bytes = response.content
-                    else:
-                        raise Exception(f"HTTP error status: {response.status_code}")
-            except Exception as e:
-                logger.error(f"Fallback download also failed: {e}")
-                raise Exception(f"No se pudo descargar la sentencia: {e}")
 
         if not pdf_bytes or len(pdf_bytes) < 100:
             raise Exception("El PDF descargado está vacío o no es válido.")
-            
+
         return pdf_bytes
 
     async def download_pdf_text(self, pdf_url: str) -> str:

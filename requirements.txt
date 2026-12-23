@@ -5,6 +5,6 @@ mcp>=2.0,<3.0
 pypdf>=3.10.0
 python-dotenv>=1.0.0
 sse-starlette>=1.6.0
-httpx>=0.24.0
 pytest>=7.0.0
 fastmcp>=4.2,<5.0
+ddddocr>=1.4.0
