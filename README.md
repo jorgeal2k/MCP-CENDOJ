@@ -39,7 +39,7 @@ Dado que el CENDOJ no dispone de una API pública y protege sus búsquedas con J
 ## Requisitos Previos
 
 *   Python 3.10 o superior instalado.
-*   Navegador Chromium de Playwright instalado en el sistema.
+*   Google Chrome instalado en el sistema. El Chromium empaquetado de Playwright no basta: CENDOJ lo rechaza con HTTP 403.
 
 ---
 
@@ -90,10 +90,12 @@ Si no deseas utilizar los scripts de automatización, puedes inicializar el proy
     pip install -r requirements.txt
     ```
 
-4.  **Instalar el navegador Chromium para Playwright:**
-    ```powershell
-    playwright install chromium
+4.  **Instalar Google Chrome** en el sistema. En Debian/Ubuntu:
+    ```bash
+    curl -fsSL -o /tmp/google-chrome-stable_current_amd64.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+    sudo apt-get install -y /tmp/google-chrome-stable_current_amd64.deb
     ```
+    En Windows, instala Chrome desde el instalador oficial. Playwright lo localiza con `channel="chrome"`.
 
 5.  **Crear el archivo de configuración `.env`:**
     Crea un archivo llamado `.env` en la raíz del proyecto y escribe la siguiente línea:
@@ -184,6 +186,22 @@ Esta guía muestra cómo puedes hablarle al asistente en lenguaje natural y conv
    * **Tu prompt en lenguaje natural:** *"Tengo entendido que hay una sentencia famosa del Supremo sobre los intereses abusivos de las tarjetas revolving de Wizink. Búscala, léela entera y explícame en dos párrafos sencillos qué decidió el tribunal sobre el porcentaje de interés."*
    * **Cómo lo procesa la IA tras bambalinas:** Localiza la sentencia clave (ej. usando palabras clave como `"Wizink"`, `"revolving"`, `"usura"`), descarga su PDF completo usando `obtener_texto_resolucion`, lee los fundamentos de derecho y redacta el resumen ejecutivo.
    * **Respuesta que recibes:** Una explicación sencilla libre de tecnicismos complejos sobre el umbral a partir del cual el interés se considera usurario y nulo.
+
+---
+
+## Bloqueo HTTP 403 de Chromium headless
+
+Desde diciembre de 2026, `https://www.poderjudicial.es/search/indexAN.jsp` responde HTTP 403 al Chromium headless que instala Playwright. La página de error no contiene `input#frmBusquedajurisprudencia_TEXT`, así que la búsqueda agotaba 30 segundos en `page.focus` aunque el formulario del portal no hubiera cambiado. El mismo fallo está descrito en el [issue #7](https://github.com/ComputingVictor/MCP-CENDOJ/issues/7).
+
+Falsificar el User-Agent o `sec-ch-ua` no evita el 403 mientras el navegador siga siendo el Chromium empaquetado. Google Chrome instalado, lanzado en headless con un User-Agent que no contiene `HeadlessChrome`, sí recibe HTTP 200 y el formulario está presente.
+
+`app/scraper.py` aplica esto:
+
+* Lanza el Chrome del sistema con `channel="chrome"`, no el binario de Playwright.
+* Conserva el User-Agent de Chrome 120 ya definido en el contexto, que no delata el modo headless.
+* Tras `page.goto()`, si no hay respuesta o el estado es 400 o superior, lanza `RuntimeError` con `CENDOJ ha devuelto HTTP {status}` antes de esperar al selector. La herramienta MCP lo devuelve como `Error al buscar jurisprudencia en CENDOJ: ...`.
+
+Sin Google Chrome instalado, el arranque del navegador falla. No hay vuelta automática al Chromium empaquetado, porque esa vía vuelve a recibir 403.
 
 ---
 

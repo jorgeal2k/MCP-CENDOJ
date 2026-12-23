@@ -97,7 +97,10 @@ class CendojScraper:
     async def start(self):
         logger.info(f"Starting Playwright scraper (headless={self.headless})...")
         self.playwright = await async_playwright().start()
+        # CENDOJ rejects Playwright's bundled headless Chromium with HTTP 403.
+        # Installed Google Chrome is accepted when the UA does not say HeadlessChrome.
         self.browser = await self.playwright.chromium.launch(
+            channel="chrome",
             headless=self.headless,
             args=["--disable-web-security", "--no-sandbox"]
         )
@@ -153,7 +156,15 @@ class CendojScraper:
         page_num: int = 1
     ) -> SearchResponse:
         logger.info(f"Navigating to CENDOJ search form: {self.base_url}")
-        await self.page.goto(self.base_url)
+        response = await self.page.goto(
+            self.base_url,
+            wait_until="domcontentloaded",
+            timeout=30000,
+        )
+        if response is None:
+            raise RuntimeError("CENDOJ no ha respondido")
+        if response.status >= 400:
+            raise RuntimeError(f"CENDOJ ha devuelto HTTP {response.status}")
         await self.page.wait_for_load_state("networkidle")
         
         await self._dismiss_modal()
