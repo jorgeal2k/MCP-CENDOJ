@@ -162,8 +162,11 @@ class CendojScraper:
             timeout=30000,
         )
         if response is None:
+            logger.error("CENDOJ no ha respondido: page.goto no devolvió respuesta HTTP")
             raise RuntimeError("CENDOJ no ha respondido")
+        logger.info(f"CENDOJ respondió HTTP {response.status} en {response.url}")
         if response.status >= 400:
+            logger.error(f"CENDOJ ha devuelto HTTP {response.status}")
             raise RuntimeError(f"CENDOJ ha devuelto HTTP {response.status}")
         await self.page.wait_for_load_state("networkidle")
         
